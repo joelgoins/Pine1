@@ -1,0 +1,221 @@
+//@version=6
+// ============================================================================
+// SPY 3-Minute Intraday Strategy
+// ----------------------------------------------------------------------------
+// Designed for: SPY on the 3-minute chart (regular trading hours).
+// Logic: Trend (EMA ribbon) + Intraday bias (VWAP) + Momentum (RSI) confirm
+//        entries. ATR-based stops and take-profits with trailing option.
+//        Flat-by-close to avoid overnight risk.
+//
+// How to use:
+//   1. In TradingView, open SPY on a 3-minute chart.
+//   2. Pine Editor -> paste this file -> "Add to chart".
+//   3. Open "Strategy Tester" panel for backtest results.
+//   4. Tune inputs under the gear icon (Settings).
+// ============================================================================
+
+strategy(
+     title                = "SPY 3m Trend+VWAP+RSI Strategy",
+     shorttitle           = "SPY 3m Strat",
+     overlay              = true,
+     pyramiding           = 0,
+     default_qty_type     = strategy.percent_of_equity,
+     default_qty_value    = 25,
+     initial_capital      = 25000,
+     commission_type      = strategy.commission.cash_per_order,
+     commission_value     = 1.00,
+     slippage             = 1,
+     calc_on_every_tick   = false,
+     process_orders_on_close = true,
+     currency             = currency.USD)
+
+// ---------------------------------------------------------------------------
+// Inputs
+// ---------------------------------------------------------------------------
+grpTrend    = "Trend Filter (EMAs)"
+emaFastLen  = input.int(9,  "Fast EMA",   minval=1, group=grpTrend)
+emaMidLen   = input.int(21, "Mid EMA",    minval=1, group=grpTrend)
+emaSlowLen  = input.int(50, "Slow EMA",   minval=1, group=grpTrend)
+useVwap     = input.bool(true, "Require price on trend side of VWAP", group=grpTrend)
+
+grpMom      = "Momentum (RSI)"
+rsiLen      = input.int(14, "RSI Length", minval=2, group=grpMom)
+rsiLongMin  = input.float(50.0, "Long: RSI must be above",  step=1.0, group=grpMom)
+rsiLongMax  = input.float(70.0, "Long: RSI must be below (avoid chasing)", step=1.0, group=grpMom)
+rsiShortMax = input.float(50.0, "Short: RSI must be below", step=1.0, group=grpMom)
+rsiShortMin = input.float(30.0, "Short: RSI must be above (avoid capitulation)", step=1.0, group=grpMom)
+
+grpRisk     = "Risk / Exits (ATR)"
+atrLen      = input.int(14,  "ATR Length", minval=1, group=grpRisk)
+atrStopMult = input.float(1.5, "Stop-loss ATR multiple",   step=0.1, minval=0.1, group=grpRisk)
+atrTpMult   = input.float(2.5, "Take-profit ATR multiple", step=0.1, minval=0.1, group=grpRisk)
+useTrail    = input.bool(true, "Use ATR trailing stop after TP1 partial?", group=grpRisk)
+tp1Frac     = input.float(0.5, "TP1 partial fraction (0-1)", step=0.1, minval=0.0, maxval=1.0, group=grpRisk)
+atrTrailMult= input.float(2.0, "Trail ATR multiple",        step=0.1, minval=0.1, group=grpRisk)
+
+grpSess     = "Session"
+useSession  = input.bool(true, "Trade only during US regular hours", group=grpSess)
+sessionStr  = input.session("0930-1555", "Entry Session (exchange TZ)", group=grpSess)
+flatClose   = input.bool(true, "Flatten all positions before close", group=grpSess)
+flatTime    = input.session("1555-1600", "Flatten Session", group=grpSess)
+
+grpDir      = "Direction"
+allowLongs  = input.bool(true, "Allow Longs",  group=grpDir)
+allowShorts = input.bool(true, "Allow Shorts", group=grpDir)
+
+grpViz      = "Visuals"
+showEmas    = input.bool(true, "Show EMAs",   group=grpViz)
+showVwap    = input.bool(true, "Show VWAP",   group=grpViz)
+showSignals = input.bool(true, "Show buy/sell markers", group=grpViz)
+showStops   = input.bool(true, "Show SL/TP lines while in trade", group=grpViz)
+
+// ---------------------------------------------------------------------------
+// Core indicators
+// ---------------------------------------------------------------------------
+emaFast = ta.ema(close, emaFastLen)
+emaMid  = ta.ema(close, emaMidLen)
+emaSlow = ta.ema(close, emaSlowLen)
+
+// Session-anchored VWAP (resets each day)
+vwapVal = ta.vwap(hlc3)
+
+rsiVal  = ta.rsi(close, rsiLen)
+atrVal  = ta.atr(atrLen)
+
+// ---------------------------------------------------------------------------
+// Session logic
+// ---------------------------------------------------------------------------
+inEntrySession = not useSession or not na(time(timeframe.period, sessionStr, "America/New_York"))
+inFlatWindow   = flatClose and not na(time(timeframe.period, flatTime,   "America/New_York"))
+
+// ---------------------------------------------------------------------------
+// Trend and entry conditions
+// ---------------------------------------------------------------------------
+bullTrend = emaFast > emaMid and emaMid > emaSlow
+bearTrend = emaFast < emaMid and emaMid < emaSlow
+
+vwapLongOK  = not useVwap or close > vwapVal
+vwapShortOK = not useVwap or close < vwapVal
+
+rsiLongOK  = rsiVal > rsiLongMin  and rsiVal < rsiLongMax
+rsiShortOK = rsiVal < rsiShortMax and rsiVal > rsiShortMin
+
+// Entry trigger: fast EMA cross of mid EMA in the trend direction
+crossUp   = ta.crossover(emaFast,  emaMid)
+crossDown = ta.crossunder(emaFast, emaMid)
+
+longSignal  = allowLongs  and inEntrySession and bullTrend and vwapLongOK  and rsiLongOK  and crossUp
+shortSignal = allowShorts and inEntrySession and bearTrend and vwapShortOK and rsiShortOK and crossDown
+
+// ---------------------------------------------------------------------------
+// Entry / exit orders with ATR stop + take-profit
+// ---------------------------------------------------------------------------
+var float entryPrice = na
+var float stopPrice  = na
+var float tp1Price   = na
+var float tp2Price   = na
+var bool  tp1Filled  = false
+
+// Long entry
+if longSignal and strategy.position_size == 0
+    strategy.entry("Long", strategy.long)
+    entryPrice := close
+    stopPrice  := close - atrStopMult * atrVal
+    tp1Price   := close + atrTpMult  * atrVal * 0.6
+    tp2Price   := close + atrTpMult  * atrVal
+    tp1Filled  := false
+
+// Short entry
+if shortSignal and strategy.position_size == 0
+    strategy.entry("Short", strategy.short)
+    entryPrice := close
+    stopPrice  := close + atrStopMult * atrVal
+    tp1Price   := close - atrTpMult  * atrVal * 0.6
+    tp2Price   := close - atrTpMult  * atrVal
+    tp1Filled  := false
+
+// Partial TP1, runner goes to TP2 with optional trailing
+if strategy.position_size > 0
+    strategy.exit("L-TP1", from_entry="Long", qty_percent=tp1Frac * 100, limit=tp1Price, stop=stopPrice)
+    trailStop = useTrail and tp1Filled ? math.max(stopPrice, close - atrTrailMult * atrVal) : stopPrice
+    strategy.exit("L-TP2", from_entry="Long", limit=tp2Price, stop=trailStop)
+    if not tp1Filled and high >= tp1Price
+        tp1Filled := true
+        // Once TP1 fills, move stop to breakeven
+        stopPrice := math.max(stopPrice, entryPrice)
+
+if strategy.position_size < 0
+    strategy.exit("S-TP1", from_entry="Short", qty_percent=tp1Frac * 100, limit=tp1Price, stop=stopPrice)
+    trailStop = useTrail and tp1Filled ? math.min(stopPrice, close + atrTrailMult * atrVal) : stopPrice
+    strategy.exit("S-TP2", from_entry="Short", limit=tp2Price, stop=trailStop)
+    if not tp1Filled and low <= tp1Price
+        tp1Filled := true
+        stopPrice := math.min(stopPrice, entryPrice)
+
+// Flatten at end of day
+if inFlatWindow and strategy.position_size != 0
+    strategy.close_all(comment="EOD Flat")
+
+// Reset tracking on flat
+if strategy.position_size == 0
+    entryPrice := na
+    stopPrice  := na
+    tp1Price   := na
+    tp2Price   := na
+    tp1Filled  := false
+
+// ---------------------------------------------------------------------------
+// Plotting
+// ---------------------------------------------------------------------------
+plot(showEmas ? emaFast : na, "EMA Fast", color=color.new(color.aqua,    0), linewidth=1)
+plot(showEmas ? emaMid  : na, "EMA Mid",  color=color.new(color.orange,  0), linewidth=1)
+plot(showEmas ? emaSlow : na, "EMA Slow", color=color.new(color.fuchsia, 0), linewidth=2)
+plot(showVwap ? vwapVal : na, "VWAP",     color=color.new(color.yellow,  0), linewidth=2)
+
+plotshape(showSignals and longSignal,  title="BUY",  style=shape.labelup,
+     location=location.belowbar, color=color.new(color.green, 0),
+     textcolor=color.white, text="BUY",  size=size.tiny)
+plotshape(showSignals and shortSignal, title="SELL", style=shape.labeldown,
+     location=location.abovebar, color=color.new(color.red,   0),
+     textcolor=color.white, text="SELL", size=size.tiny)
+
+bgcolor(useSession and not inEntrySession ? color.new(color.gray, 92) : na,
+     title="Out of session shading")
+
+// Show SL / TP lines while in a trade
+plot(showStops and strategy.position_size != 0 ? stopPrice : na, "Stop",
+     color=color.new(color.red, 0), style=plot.style_linebr, linewidth=2)
+plot(showStops and strategy.position_size != 0 ? tp1Price  : na, "TP1",
+     color=color.new(color.lime, 0), style=plot.style_linebr, linewidth=1)
+plot(showStops and strategy.position_size != 0 ? tp2Price  : na, "TP2",
+     color=color.new(color.green, 0), style=plot.style_linebr, linewidth=2)
+
+// ---------------------------------------------------------------------------
+// Alerts (so you can forward signals to brokers/webhooks)
+// ---------------------------------------------------------------------------
+alertcondition(longSignal,  title="SPY 3m BUY",  message="SPY 3m BUY signal at {{close}}")
+alertcondition(shortSignal, title="SPY 3m SELL", message="SPY 3m SELL signal at {{close}}")
+
+// ---------------------------------------------------------------------------
+// On-chart stats table (quick glance at backtest)
+// ---------------------------------------------------------------------------
+var table stats = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 70), border_width=1)
+if barstate.islast
+    net = strategy.netprofit
+    trades = strategy.closedtrades
+    wins = strategy.wintrades
+    wr  = trades > 0 ? (wins / trades) * 100 : 0.0
+    pf  = strategy.grossloss != 0 ? strategy.grossprofit / math.abs(strategy.grossloss) : na
+    dd  = strategy.max_drawdown
+    table.cell(stats, 0, 0, "Metric",      text_color=color.white, bgcolor=color.new(color.blue, 50))
+    table.cell(stats, 1, 0, "Value",       text_color=color.white, bgcolor=color.new(color.blue, 50))
+    table.cell(stats, 0, 1, "Net P/L",     text_color=color.white)
+    table.cell(stats, 1, 1, str.tostring(net, "#.##"), text_color=color.white)
+    table.cell(stats, 0, 2, "Trades",      text_color=color.white)
+    table.cell(stats, 1, 2, str.tostring(trades), text_color=color.white)
+    table.cell(stats, 0, 3, "Win Rate %",  text_color=color.white)
+    table.cell(stats, 1, 3, str.tostring(wr, "#.##"), text_color=color.white)
+    table.cell(stats, 0, 4, "Profit Fac",  text_color=color.white)
+    table.cell(stats, 1, 4, na(pf) ? "n/a" : str.tostring(pf, "#.##"), text_color=color.white)
+    table.cell(stats, 0, 5, "Max DD ($)",  text_color=color.white)
+    table.cell(stats, 1, 5, str.tostring(dd, "#.##"), text_color=color.white)

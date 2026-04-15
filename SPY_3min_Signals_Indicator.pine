@@ -1,0 +1,49 @@
+//@version=6
+// ============================================================================
+// SPY 3-Minute Buy/Sell Signals (Indicator version)
+// ----------------------------------------------------------------------------
+// Same entry logic as SPY_3min_Strategy.pine but as a pure indicator so it
+// can run alongside another strategy or fire alerts without position logic.
+// ============================================================================
+indicator("SPY 3m Buy/Sell Signals", shorttitle="SPY 3m Signals", overlay=true)
+
+// Inputs (kept minimal to mirror the strategy defaults)
+emaFastLen  = input.int(9,  "Fast EMA")
+emaMidLen   = input.int(21, "Mid EMA")
+emaSlowLen  = input.int(50, "Slow EMA")
+rsiLen      = input.int(14, "RSI Length")
+useVwap     = input.bool(true, "Require VWAP bias")
+useSession  = input.bool(true, "RTH only")
+sessionStr  = input.session("0930-1555", "Session")
+
+// Indicators
+emaFast = ta.ema(close, emaFastLen)
+emaMid  = ta.ema(close, emaMidLen)
+emaSlow = ta.ema(close, emaSlowLen)
+vwapVal = ta.vwap(hlc3)
+rsiVal  = ta.rsi(close, rsiLen)
+
+inSession = not useSession or not na(time(timeframe.period, sessionStr, "America/New_York"))
+
+bullTrend = emaFast > emaMid and emaMid > emaSlow
+bearTrend = emaFast < emaMid and emaMid < emaSlow
+vwapLongOK  = not useVwap or close > vwapVal
+vwapShortOK = not useVwap or close < vwapVal
+rsiLongOK  = rsiVal > 50 and rsiVal < 70
+rsiShortOK = rsiVal < 50 and rsiVal > 30
+
+buySig  = inSession and bullTrend and vwapLongOK  and rsiLongOK  and ta.crossover(emaFast, emaMid)
+sellSig = inSession and bearTrend and vwapShortOK and rsiShortOK and ta.crossunder(emaFast, emaMid)
+
+plot(emaFast, "EMA Fast", color=color.aqua)
+plot(emaMid,  "EMA Mid",  color=color.orange)
+plot(emaSlow, "EMA Slow", color=color.fuchsia, linewidth=2)
+plot(vwapVal, "VWAP",     color=color.yellow,  linewidth=2)
+
+plotshape(buySig,  style=shape.labelup,   location=location.belowbar,
+     color=color.green, textcolor=color.white, text="BUY",  size=size.tiny)
+plotshape(sellSig, style=shape.labeldown, location=location.abovebar,
+     color=color.red,   textcolor=color.white, text="SELL", size=size.tiny)
+
+alertcondition(buySig,  title="SPY 3m BUY",  message="SPY 3m BUY at {{close}}")
+alertcondition(sellSig, title="SPY 3m SELL", message="SPY 3m SELL at {{close}}")
