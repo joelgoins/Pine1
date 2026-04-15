@@ -63,11 +63,25 @@ grpDir      = "Direction"
 allowLongs  = input.bool(true, "Allow Longs",  group=grpDir)
 allowShorts = input.bool(true, "Allow Shorts", group=grpDir)
 
+grpVix      = "VIX Confirmation"
+useVix      = input.bool(true,  "Use VIX confirmation", group=grpVix,
+     tooltip="Requires VIX to be trending DOWN for longs and UP for shorts.")
+vixSymbol   = input.symbol("CBOE:VIX", "VIX Symbol", group=grpVix,
+     tooltip="Try CBOE:VIX or TVC:VIX if one isn't available on your plan.")
+vixEmaFast  = input.int(5,  "VIX Fast EMA", minval=1, group=grpVix)
+vixEmaSlow  = input.int(20, "VIX Slow EMA", minval=1, group=grpVix)
+useVixRange = input.bool(true, "Filter by absolute VIX range", group=grpVix)
+vixMin      = input.float(11.0, "Skip if VIX below (too quiet)",  step=0.5, group=grpVix)
+vixMax      = input.float(35.0, "Skip if VIX above (too volatile)", step=0.5, group=grpVix)
+vixSpikePct = input.float(8.0,  "Block entries if VIX jumped > % on last bar", step=0.5, group=grpVix,
+     tooltip="Avoids entering right on a fear spike. Set to 0 to disable.")
+
 grpViz      = "Visuals"
 showEmas    = input.bool(true, "Show EMAs",   group=grpViz)
 showVwap    = input.bool(true, "Show VWAP",   group=grpViz)
 showSignals = input.bool(true, "Show buy/sell markers", group=grpViz)
 showStops   = input.bool(true, "Show SL/TP lines while in trade", group=grpViz)
+showVixPane = input.bool(true, "Show VIX status table", group=grpViz)
 
 // ---------------------------------------------------------------------------
 // Core indicators
@@ -81,6 +95,29 @@ vwapVal = ta.vwap(hlc3)
 
 rsiVal  = ta.rsi(close, rsiLen)
 atrVal  = ta.atr(atrLen)
+
+// ---------------------------------------------------------------------------
+// VIX data & confirmation
+// ---------------------------------------------------------------------------
+// Pull VIX at the chart's own timeframe so it aligns bar-for-bar with SPY.
+vixClose = request.security(vixSymbol, timeframe.period, close,
+     lookahead=barmerge.lookahead_off)
+vixPrev  = request.security(vixSymbol, timeframe.period, close[1],
+     lookahead=barmerge.lookahead_off)
+
+vixFastEma = ta.ema(vixClose, vixEmaFast)
+vixSlowEma = ta.ema(vixClose, vixEmaSlow)
+
+vixFalling = vixFastEma < vixSlowEma          // risk-on: favors longs
+vixRising  = vixFastEma > vixSlowEma          // risk-off: favors shorts
+
+vixInRange = not useVixRange or (vixClose >= vixMin and vixClose <= vixMax)
+
+vixBarPct  = nz(vixPrev) != 0 ? (vixClose - vixPrev) / vixPrev * 100.0 : 0.0
+vixSpikeOK = vixSpikePct <= 0 or math.abs(vixBarPct) < vixSpikePct
+
+vixLongOK  = not useVix or (vixFalling and vixInRange and vixSpikeOK)
+vixShortOK = not useVix or (vixRising  and vixInRange and vixSpikeOK)
 
 // ---------------------------------------------------------------------------
 // Session logic
@@ -104,8 +141,8 @@ rsiShortOK = rsiVal < rsiShortMax and rsiVal > rsiShortMin
 crossUp   = ta.crossover(emaFast,  emaMid)
 crossDown = ta.crossunder(emaFast, emaMid)
 
-longSignal  = allowLongs  and inEntrySession and bullTrend and vwapLongOK  and rsiLongOK  and crossUp
-shortSignal = allowShorts and inEntrySession and bearTrend and vwapShortOK and rsiShortOK and crossDown
+longSignal  = allowLongs  and inEntrySession and bullTrend and vwapLongOK  and rsiLongOK  and vixLongOK  and crossUp
+shortSignal = allowShorts and inEntrySession and bearTrend and vwapShortOK and rsiShortOK and vixShortOK and crossDown
 
 // ---------------------------------------------------------------------------
 // Entry / exit orders with ATR stop + take-profit
@@ -199,7 +236,7 @@ alertcondition(shortSignal, title="SPY 3m SELL", message="SPY 3m SELL signal at 
 // ---------------------------------------------------------------------------
 // On-chart stats table (quick glance at backtest)
 // ---------------------------------------------------------------------------
-var table stats = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 70), border_width=1)
+var table stats = table.new(position.top_right, 2, 9, bgcolor=color.new(color.black, 70), border_width=1)
 if barstate.islast
     net = strategy.netprofit
     trades = strategy.closedtrades
@@ -207,6 +244,8 @@ if barstate.islast
     wr  = trades > 0 ? (wins / trades) * 100 : 0.0
     pf  = strategy.grossloss != 0 ? strategy.grossprofit / math.abs(strategy.grossloss) : na
     dd  = strategy.max_drawdown
+    vixBiasTxt = vixFalling ? "Falling (bull)" : vixRising ? "Rising (bear)" : "Flat"
+    vixBiasCol = vixFalling ? color.lime : vixRising ? color.red : color.gray
     table.cell(stats, 0, 0, "Metric",      text_color=color.white, bgcolor=color.new(color.blue, 50))
     table.cell(stats, 1, 0, "Value",       text_color=color.white, bgcolor=color.new(color.blue, 50))
     table.cell(stats, 0, 1, "Net P/L",     text_color=color.white)
@@ -219,3 +258,11 @@ if barstate.islast
     table.cell(stats, 1, 4, na(pf) ? "n/a" : str.tostring(pf, "#.##"), text_color=color.white)
     table.cell(stats, 0, 5, "Max DD ($)",  text_color=color.white)
     table.cell(stats, 1, 5, str.tostring(dd, "#.##"), text_color=color.white)
+    if showVixPane
+        table.cell(stats, 0, 6, "VIX",         text_color=color.white)
+        table.cell(stats, 1, 6, str.tostring(vixClose, "#.##"), text_color=color.white)
+        table.cell(stats, 0, 7, "VIX Bias",    text_color=color.white)
+        table.cell(stats, 1, 7, vixBiasTxt,    text_color=vixBiasCol)
+        table.cell(stats, 0, 8, "VIX bar %",   text_color=color.white)
+        table.cell(stats, 1, 8, str.tostring(vixBarPct, "#.##") + "%",
+             text_color = math.abs(vixBarPct) >= vixSpikePct and vixSpikePct > 0 ? color.red : color.white)

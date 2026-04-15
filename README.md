@@ -11,12 +11,20 @@ Pine Script v6 strategy + indicator for trading SPY on the 3-minute chart.
 
 ## How it works
 
-An entry fires when **three conditions agree**:
+An entry fires when **four conditions agree**:
 
 1. **Trend** — EMA ribbon stacked (9 > 21 > 50 for longs, reversed for shorts).
 2. **Intraday bias** — Price on the correct side of session VWAP.
 3. **Momentum** — RSI(14) in a "with-trend, not extended" zone
    (longs: 50–70, shorts: 30–50).
+4. **Volatility regime (VIX)** — VIX trend agrees with SPY direction, and
+   VIX is within an acceptable range:
+   - Longs require `EMA5(VIX) < EMA20(VIX)` (VIX falling → risk-on).
+   - Shorts require `EMA5(VIX) > EMA20(VIX)` (VIX rising → risk-off).
+   - Optional range filter blocks trades when VIX < 11 (dead market) or
+     VIX > 35 (too chaotic).
+   - Optional spike filter blocks entries when VIX moved more than N% on
+     the last bar (avoids entering right on a fear flash).
 
 Signal trigger: fast EMA crosses the mid EMA in the direction of the trend
 during regular US trading hours.
@@ -43,6 +51,9 @@ during regular US trading hours.
   gap between fast and mid EMAs.
 - If stops are too tight on volatile days, raise `atrStopMult`.
 - Commission default is $1/order; adjust to your broker.
+- If VIX confirmation kills too many trades, loosen it by disabling the
+  range filter or lowering the spike-% threshold to 0 (disabled).
+- If `CBOE:VIX` isn't available on your TradingView plan, try `TVC:VIX`.
 
 ## Alerts
 
